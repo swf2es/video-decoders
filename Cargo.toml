@@ -1,0 +1,36 @@
+[package]
+name = "video_decoders"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Flash's embedded video, Sorenson H.263 and VP6, decoded to RGBA in one WebAssembly file"
+repository = "https://github.com/swf2es/video-decoders"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+h263-rs = { git = "https://github.com/ruffle-rs/h263-rs", rev = "9cdfc4b011277b4714d51def64d0288aa2df9de1" }
+h263-rs-yuv = { git = "https://github.com/ruffle-rs/h263-rs", rev = "9cdfc4b011277b4714d51def64d0288aa2df9de1" }
+h263-rs-deblock = { git = "https://github.com/ruffle-rs/h263-rs", rev = "9cdfc4b011277b4714d51def64d0288aa2df9de1" }
+nihav_core = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "b412f20bb62d3e84a022e34a2cdb08f84584a58f" }
+nihav_codec_support = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "b412f20bb62d3e84a022e34a2cdb08f84584a58f" }
+nihav_duck = { git = "https://github.com/ruffle-rs/nihav-vp6", rev = "b412f20bb62d3e84a022e34a2cdb08f84584a58f" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+# The tests run the decoders as the release build does: without debug assertions, and with
+# arithmetic that wraps, which both decoders rely on for broken frames.
+[profile.test]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

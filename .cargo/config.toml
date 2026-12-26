@@ -1,0 +1,4 @@
+# The colour conversion and the deblocking filter are written with 128-bit vectors, which every
+# current browser has.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
