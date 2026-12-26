@@ -15,7 +15,7 @@ The decoders are other people's work, used as they are and pinned by revision:
   [nihav-vp6](https://github.com/ruffle-rs/nihav-vp6).
 
 What is here is the API around them, the checks that keep broken files from
-ending in a panic, and the tests.
+ending in a panic, what Flash does otherwise (below), and the tests.
 
 ## The API
 
@@ -37,7 +37,8 @@ void video_close(video *);
 - `video_open` makes a decoder, as many as wanted beside each other. `codec` is
   the number DefineVideoStream and FLV have for it: 2 for Sorenson H.263, 4 for
   VP6, 5 for VP6 with alpha; null for any other. A frame larger than
-  `max_width` by `max_height` is refused before anything is allocated for it.
+  `max_width` by `max_height` is refused before anything is allocated for it. A
+  picture takes memory for whole macroblocks, up to 15 pixels more a side.
 - `video_input` gives room for a frame of `length` bytes, or null where there is
   not that much memory. The bytes are a VideoFrame tag's, without what an FLV
   has before them (a byte for Sorenson, two for VP6).
@@ -74,9 +75,12 @@ void video_close(video *);
   is opaque. They stay until the next call that takes the decoder and is not
   `video_width` or `video_height`. The conversion happens here and is kept, so
   frames decoded only to reach another cost no conversion.
-- `deblocking` is DefineVideoStream's field: 0 does as the frame says, 1 is off,
-  and more is on. It works on what is shown, never on what the next frame builds
-  on, which is why it is asked for with the pixels. It is Sorenson's alone.
+- `deblocking` is DefineVideoStream's field, or what a script gave the video's
+  `deblocking`: 0 does as the frame says, 1 is off, and more is on. It works on
+  what is shown, never on what the next frame builds on, which is why it is asked
+  for with the pixels. It is Sorenson's alone. Flash does not ask it for the first
+  picture that a video on the stage shows, whichever frame that is, nor for the
+  first after going back: that one is always as its frame says, so give 0 for it.
 - `video_reset` forgets every picture, as for a seek back: the next frame must be
   a key frame. `video_close` frees the decoder.
 
@@ -89,9 +93,25 @@ known to cause one, and the fuzzer looks for them, but the decoders were
 written to panic on what they do not expect, and running out of memory traps as
 well.
 
+## Sorenson as Flash has it
+
+Measured in Flash Player 32's projector, and the deblocking in 11's as well:
+
+- A picture is coded in whole macroblocks and shown cut to its size. A vector that
+  leaves it reads what was decoded behind the cut, as in FFmpeg, and not the last
+  row and column repeated.
+- The deblocking filter works on the whole macroblocks too, before the cut, so
+  what is hidden changes what is shown beside it.
+- In the last row of macroblocks, the filter misses the luma's horizontal edge in
+  the middle but for the first macroblock's 16 columns, which it filters as many
+  times as the row has macroblocks. That is a slip of Flash's, kept here.
+
+h263-rs repeats the last row and column and filters every edge once, so it is
+given each frame with its size in whole macroblocks, and the rest is done here.
+
 ## Size and speed
 
-About 214 KB, 70 KB by gzip and 55 KB by Brotli. It uses WebAssembly's SIMD.
+About 218 KB, 72 KB by gzip and 57 KB by Brotli. It uses WebAssembly's SIMD.
 
 Milliseconds a frame, the median, in Node 24 on an i9-13900H, one thread:
 
@@ -114,20 +134,16 @@ than a film of the size.
 - H.264, Screen Video and sound, and reading SWF and FLV files.
 - VP6's own deblocking and other processing of what is shown, which Flash offers
   as DefineVideoStream's levels: `deblocking` changes nothing for VP6.
-- Sorenson as FFmpeg has it where the size is not whole macroblocks. Vectors that
-  leave the picture then see its last row and column repeated, and in FFmpeg
-  what was decoded behind them, so that streams FFmpeg encoded can drift at the
-  right and lower edges until the next key frame. Which of the two Flash does is
-  not known here.
 - Interlaced VP6 has not been tested, for want of a stream.
 - Sorenson is cut where its data ends early at a macroblock, and refused where it
   ends within one. VP6 has no such end: past its data it reads zeros.
 
 ## Tests
 
-`tests/streams` holds seven small streams, all made here by `tools/streams.mjs`
+`tests/streams` holds nine small streams, all made here by `tools/streams.mjs`
 from pictures it draws (`tools/picture.mjs`), so that nobody else's video is in
-this repository. FFmpeg's encoder made the Sorenson ones. For VP6 there is no
+this repository. FFmpeg's encoder made the Sorenson ones, three of them of sizes
+that are not whole macroblocks, with vectors across the cut. For VP6 there is no
 such encoder, so `tools/vp6.mjs` is one, enough for tests: it writes both
 profiles, all three ways to code coefficients, every macroblock type, the golden
 frame, changed probabilities, and alpha.
