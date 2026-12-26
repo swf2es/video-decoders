@@ -66,9 +66,9 @@ void video_close(video *);
   did, and look wrong until the next key frame.
 - `video_width` and `video_height` are the last picture's, or 0. A key frame can
   change them. VP6 comes in whole macroblocks of 16 pixels, and its picture is
-  of that size: the size to display that its key frames have as well is not
-  used, which Flash ignores too as Ruffle's tests have it. `max_width` and `max_height` are rounded up to
-  whole macroblocks for VP6.
+  of that size: its key frames have a size to display as well, which is not
+  used here, nor by Flash (by Ruffle's tests). `max_width` and `max_height` are
+  rounded up to whole macroblocks for VP6.
 - `video_pixels` gives the last picture, `width * height * 4` bytes of RGBA from
   the top row down without gaps, or null where there is none. The colours are
   premultiplied, as VP6 with alpha has them encoded; without alpha every pixel
