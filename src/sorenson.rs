@@ -158,7 +158,7 @@ impl Sorenson {
         let [y, cb, cr] = if filter {
             let strength = QUANT_TO_STRENGTH[usize::from(picture.as_header().quantizer)];
             [
-                Cow::Owned(deblock(y, strides.0, strength)),
+                Cow::Owned(smooth_luma(y, strides.0, strength)),
                 Cow::Owned(deblock(cb, strides.1, strength)),
                 Cow::Owned(deblock(cr, strides.1, strength)),
             ]
@@ -194,4 +194,44 @@ fn decode(state: &mut H263State, data: &[u8]) -> Result<(), Failure> {
     state
         .decode_next_picture(&mut H263Reader::from_source(data))
         .map_err(|_| Failure::Broken)
+}
+
+/// `deblock` as Flash has it for the luma. In the last row of macroblocks Flash filters the
+/// horizontal edge in the middle once for each macroblock, but every time in the first one: the
+/// first 16 columns as many times as the row has macroblocks, and the others never. The vertical
+/// edges follow the horizontal ones there as everywhere.
+fn smooth_luma(plane: &[u8], stride: usize, strength: u8) -> Vec<u8> {
+    const BLOCK: usize = 8;
+    /// The rows that the filter of a horizontal edge reads and changes, half on either side.
+    const ROWS: usize = 4;
+
+    let last = plane.len() - 2 * BLOCK * stride;
+    let around =
+        plane.len() - (BLOCK + ROWS / 2) * stride..plane.len() - (BLOCK - ROWS / 2) * stride;
+    let mut rows = plane[around.clone()].to_vec();
+    for x in [0, BLOCK] {
+        // A plane 8 columns wide and 16 rows high has this edge and no other.
+        let mut block: Vec<u8> = plane[last..]
+            .chunks_exact(stride)
+            .flat_map(|row| &row[x..x + BLOCK])
+            .copied()
+            .collect();
+        for _ in 0..stride / usize::from(MACROBLOCK) {
+            let filtered = deblock(&block, BLOCK, strength);
+            if filtered == block {
+                break;
+            }
+            block = filtered;
+        }
+
+        let filtered = block.chunks_exact(BLOCK).skip(BLOCK - ROWS / 2);
+        for (row, filtered) in rows.chunks_exact_mut(stride).zip(filtered) {
+            row[x..x + BLOCK].copy_from_slice(filtered);
+        }
+    }
+
+    // A plane 4 rows high has vertical edges alone.
+    let mut smooth = deblock(plane, stride, strength);
+    smooth[around].copy_from_slice(&deblock(&rows, stride, strength));
+    smooth
 }

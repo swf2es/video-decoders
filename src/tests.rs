@@ -347,6 +347,37 @@ fn a_picture_is_its_macroblocks_cut() {
     }
 }
 
+/// The horizontal edge in the last row of macroblocks, which Flash Player 11 and 32 filter in the
+/// first macroblock's columns alone, as many times as there are macroblocks.
+#[test]
+fn the_last_edge_is_deblocked_as_flash_does() {
+    let blocks = format!("{:08b}{:08b}{:08b}{:08b}", 100, 100, 124, 124);
+    let macroblock = format!("10011{blocks}{}", "11111111".repeat(2));
+    for (count, first) in [
+        (1, [100, 101, 123, 124]),
+        (2, [101, 103, 121, 123]),
+        (3, [103, 107, 117, 121]),
+    ] {
+        let decoder = Decoder::new(SORENSON);
+        let frame = sorenson_frame(count * 16, 32, 0, &macroblock.repeat(count as usize * 2));
+        assert_eq!(decoder.decode(&frame), DECODED);
+        let pixels = decoder.pixels(ON).unwrap();
+        // The green of a column's four rows about an edge, back as luma.
+        let around = |x: usize, edge: usize| {
+            [edge - 2, edge - 1, edge, edge + 1].map(|y| {
+                let grey = f32::from(pixels[(y * usize::from(count) * 16 + x) * 4 + 1]);
+                (grey * 219.0 / 255.0 + 16.0).round() as u8
+            })
+        };
+        // The columns that no vertical edge reaches.
+        for x in (0..usize::from(count) * 16).filter(|x| (2..6).contains(&(x % 8))) {
+            assert_eq!(around(x, 8), [100, 101, 123, 124], "column {x} of {count}");
+            let last = if x < 16 { first } else { [100, 100, 124, 124] };
+            assert_eq!(around(x, 24), last, "column {x} of {count}");
+        }
+    }
+}
+
 #[test]
 fn the_smallest_pictures_can_be_deblocked() {
     for (width, height) in [(1, 1), (1, 16), (16, 1), (2, 2), (3, 3), (9, 2)] {
