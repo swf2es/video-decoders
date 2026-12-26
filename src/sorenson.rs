@@ -1,11 +1,19 @@
 //! Sorenson H.263, "Spark", through h263-rs: its decoder, its deblocking filter and its colour
 //! conversion, which are Flash Player's as Ruffle found them.
+//!
+//! A picture is coded in whole macroblocks and shown cut to its size. Flash keeps what is behind
+//! the cut: vectors that leave the picture read it, and the deblocking filter does. h263-rs cuts
+//! before it decodes, so it is given whole macroblocks here, and the cut is made after it.
+use std::borrow::Cow;
+
 use h263_rs::parser::H263Reader;
 use h263_rs::{DecoderOption, H263State, PictureOption, PictureTypeCode};
 use h263_rs_deblock::deblock::{QUANT_TO_STRENGTH, deblock};
 use h263_rs_yuv::bt601::yuv420_to_rgba;
 
 use crate::{DROPPABLE, EMPTY, Failure, INTER, KEY, Limit};
+
+const MACROBLOCK: u16 = 16;
 
 struct Header {
     kind: i32,
@@ -42,46 +50,83 @@ pub fn kind(data: &[u8]) -> Option<i32> {
     Some(header(data)?.kind)
 }
 
+/// The size in whole macroblocks, or None past what a header can ask for.
+fn round_up((width, height): (u16, u16)) -> Option<(u16, u16)> {
+    Some((
+        width.checked_next_multiple_of(MACROBLOCK)?,
+        height.checked_next_multiple_of(MACROBLOCK)?,
+    ))
+}
+
+/// The frame, whose header is sound, with another size in it. A size is a code of 3 bits, either a
+/// size itself or saying that two numbers follow, of 8 bits or of 16. The last has room for any, so
+/// it is what this writes. That moves what is behind it by whole bytes.
+fn resize(data: &[u8], (width, height): (u16, u16)) -> Vec<u8> {
+    // The start code is 16 zeros and a one, which h263-rs finds behind a bit too many as well.
+    let late = u32::from(data[2] < 0x80);
+    // Behind it are 13 bits, and then the size.
+    let before = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) >> (2 - late);
+    let code = u16::from_be_bytes([data[3], data[4]]) >> (7 - late) & 7;
+    let behind = 4 + match code {
+        0 => 2,
+        1 => 4,
+        _ => 0,
+    };
+
+    // 65 bits, or 66, and the rest of the last byte as it was.
+    let sizes = u128::from(width) << 16 | u128::from(height);
+    let head = (u128::from(before) << 3 | 1) << 32 | sizes;
+    let mut frame = Vec::with_capacity(data.len() + 4);
+    frame.extend_from_slice(&(head << (7 - late)).to_be_bytes()[7..]);
+    frame[8] |= data[behind] & 0x7f >> late;
+    frame.extend_from_slice(&data[behind + 1..]);
+    frame
+}
+
 pub struct Sorenson {
     state: H263State,
+    /// The pictures' size as they are shown. A frame has the size of the one it builds on.
+    size: Option<(u16, u16)>,
 }
 
 impl Sorenson {
     pub fn new() -> Self {
-        Self { state: state() }
+        Self {
+            state: state(),
+            size: None,
+        }
     }
 
     pub fn decode(&mut self, data: &[u8], limit: Limit) -> Result<(), Failure> {
         let header = header(data).ok_or(Failure::Broken)?;
         let size = header.size.ok_or(Failure::Broken)?;
         limit.check(size.0.into(), size.1.into())?;
-        let reference = self
-            .state
-            .get_reference_picture()
-            .and_then(|picture| picture.format().into_width_and_height());
+        let whole = round_up(size).ok_or(Failure::TooLarge)?;
+        let data = if whole == size {
+            Cow::Borrowed(data)
+        } else {
+            Cow::Owned(resize(data, whole))
+        };
 
-        if header.kind == KEY && reference != Some(size) {
+        if header.kind == KEY && self.size != Some(size) {
             // What a cut key frame does not reach comes from the reference, which h263-rs reads
             // as if it had this picture's size: it panics where it has not.
             let mut state = state();
-            decode(&mut state, data)?;
+            decode(&mut state, &data)?;
             self.state = state;
+            self.size = Some(size);
             return Ok(());
         }
 
-        match reference {
+        match self.size {
             None => Err(Failure::NoReference),
             Some(reference) if reference != size => Err(Failure::Broken),
-            Some(_) => decode(&mut self.state, data),
+            Some(_) => decode(&mut self.state, &data),
         }
     }
 
     pub fn size(&self) -> Option<(usize, usize)> {
-        let (width, height) = self
-            .state
-            .get_last_picture()?
-            .format()
-            .into_width_and_height()?;
+        let (width, height) = self.size?;
         Some((width.into(), height.into()))
     }
 
@@ -101,38 +146,52 @@ impl Sorenson {
     }
 
     pub fn rgba(&self, filter: bool) -> Vec<u8> {
-        let Some(picture) = self.state.get_last_picture() else {
+        let (Some(picture), Some((width, height))) = (self.state.get_last_picture(), self.size())
+        else {
             return Vec::new();
         };
         let (y, cb, cr) = picture.as_yuv();
-        let width = picture.luma_samples_per_row();
-        if !filter {
-            return yuv420_to_rgba(y, cb, cr, width);
-        }
+        let strides = (
+            picture.luma_samples_per_row(),
+            picture.chroma_samples_per_row(),
+        );
+        let [y, cb, cr] = if filter {
+            let strength = QUANT_TO_STRENGTH[usize::from(picture.as_header().quantizer)];
+            [
+                Cow::Owned(deblock(y, strides.0, strength)),
+                Cow::Owned(deblock(cb, strides.1, strength)),
+                Cow::Owned(deblock(cr, strides.1, strength)),
+            ]
+        } else {
+            [y, cb, cr].map(Cow::Borrowed)
+        };
 
-        let chroma_width = picture.chroma_samples_per_row();
-        let strength = QUANT_TO_STRENGTH[usize::from(picture.as_header().quantizer)];
+        let half = (width.div_ceil(2), height.div_ceil(2));
         yuv420_to_rgba(
-            &smooth(y, width, strength),
-            &smooth(cb, chroma_width, strength),
-            &smooth(cr, chroma_width, strength),
+            &cut(y, strides.0, (width, height)),
+            &cut(cb, strides.1, half),
+            &cut(cr, strides.1, half),
             width,
         )
     }
+}
+
+/// The first `width` samples of the first `height` rows of a plane.
+fn cut(plane: Cow<[u8]>, stride: usize, (width, height): (usize, usize)) -> Cow<[u8]> {
+    if plane.len() == width * height {
+        return plane;
+    }
+
+    let mut shown = Vec::with_capacity(width * height);
+    for row in plane.chunks_exact(stride).take(height) {
+        shown.extend_from_slice(&row[..width]);
+    }
+
+    Cow::Owned(shown)
 }
 
 fn decode(state: &mut H263State, data: &[u8]) -> Result<(), Failure> {
     state
         .decode_next_picture(&mut H263Reader::from_source(data))
         .map_err(|_| Failure::Broken)
-}
-
-/// `deblock`, but for a plane of a single row, which has no edge to filter and on which it
-/// panics.
-fn smooth(plane: &[u8], width: usize, strength: u8) -> Vec<u8> {
-    if plane.len() < width * 2 {
-        return plane.to_vec();
-    }
-
-    deblock(plane, width, strength)
 }

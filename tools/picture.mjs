@@ -1,5 +1,6 @@
 // The pictures the tests' streams are encoded from, drawn here so that nobody else's are needed: a
-// slope of colours, stripes, and a disc that moves, whose alpha is a slope inside a ring.
+// slope of colours, stripes, and a disc that moves, whose alpha is a slope inside a ring; and waves
+// that move as a whole.
 
 /** The planes of picture `t` of a film, 8-bit BT.601 as video has it, 16 to 235, with alpha. */
 export function draw(width, height, t) {
@@ -33,6 +34,32 @@ export function draw(width, height, t) {
   }
 
   return { y, cb, cr, alpha };
+}
+
+/**
+ * Picture `t` of a film that moves left and up under the camera, so that an encoder finds what
+ * comes in at the right and lower edges behind them, in the picture before.
+ */
+export function pan(width, height, t) {
+  const plane = (columns, rows, scale, middle, reach) => {
+    const samples = new Uint8Array(columns * rows);
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < columns; i++) {
+        const x = i * scale + 3 * t;
+        const y = j * scale + 2 * t;
+        const waves = Math.sin(x / 4 + Math.sin(y / 9) * 2) + Math.sin(y / 5 - x / 13);
+        samples[j * columns + i] = middle + (reach * waves) / 2;
+      }
+    }
+
+    return samples;
+  };
+  const half = [(width + 1) >> 1, (height + 1) >> 1];
+  return {
+    y: plane(width, height, 1, 126, 90),
+    cb: plane(...half, 2, 128, 50),
+    cr: plane(...half, 2, 128, -50),
+  };
 }
 
 /** The colours premultiplied, as Flash's encoders have them: black where there is no alpha. */

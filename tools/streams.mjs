@@ -23,7 +23,7 @@ import {
   writeStream,
 } from "../tests/video.mjs";
 import { readVideo, writeFlv } from "./flv.mjs";
-import { draw, premultiply, toRgba } from "./picture.mjs";
+import { draw, pan, premultiply, toRgba } from "./picture.mjs";
 import {
   ADVANCED,
   APART,
@@ -62,8 +62,8 @@ function ffmpeg(input, ...options) {
   return execFileSync("ffmpeg", ["-v", "error", ...options, "-"], { input, maxBuffer: 2 ** 31 });
 }
 
-function sorenson(width, height, count, quantizer, ...options) {
-  const pictures = Array.from({ length: count }, (_, t) => draw(width, height, t));
+function sorenson(picture, width, height, count, quantizer, ...options) {
+  const pictures = Array.from({ length: count }, (_, t) => picture(width, height, t));
   const raw = Buffer.concat(pictures.flatMap(({ y, cb, cr }) => [y, cb, cr]));
   const input = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", `${width}x${height}`, "-i", "-"];
   const coding = ["-c:v", "flv1", "-q:v", `${quantizer}`, "-bitexact", ...options, "-f", "flv"];
@@ -208,13 +208,7 @@ function reference(codec, frames, isKey, width, height) {
   return pictures;
 }
 
-/**
- * How much the module's pictures differ from FFmpeg's, and whether that is within the bound.
- *
- * A Sorenson size that is not whole macroblocks has none: where a vector leaves the picture,
- * h263-rs repeats the picture's last row and column, and FFmpeg what the macroblocks hold behind
- * them. Which of the two Flash does is not known here.
- */
+/** How much the module's pictures differ from FFmpeg's, and whether that is within the bound. */
 function check(exports, name, codec, frames) {
   const video = new Video(exports, codec);
   const kinds = frames.map((frame) => video.kind(frame));
@@ -254,9 +248,8 @@ function check(exports, name, codec, frames) {
       `${bytes} bytes; from FFmpeg's at most ${most} (frame ${where}), ` +
       `${(sum / samples).toFixed(4)} on average`,
   );
-  const whole = video.width % 16 === 0 && video.height % 16 === 0;
   video.close();
-  return most <= BOUNDS[codec] || (codec === SORENSON && !whole);
+  return most <= BOUNDS[codec];
 }
 
 const [first, ...rest] = process.argv.slice(2);
@@ -271,7 +264,7 @@ if (first === "--bench") {
     [1280, 720],
   ]) {
     const size = `${width}x${height}`;
-    write(`sorenson-${size}`, SORENSON, sorenson(width, height, 50, 4, "-g", "25"));
+    write(`sorenson-${size}`, SORENSON, sorenson(draw, width, height, 50, 4, "-g", "25"));
     const options = { profile: ADVANCED, coefficients: APART };
     write(`vp6-${size}`, VP6, vp6(width, height, 20, options, 1, 40));
     write(`vp6-alpha-${size}`, VP6_ALPHA, vp6Alpha(width, height, 20, options, 1, 40));
@@ -287,12 +280,15 @@ if (first === "--bench") {
   }
 } else {
   const streams = {
-    sorenson: [SORENSON, sorenson(80, 64, 12, 5, "-g", "8")],
+    sorenson: [SORENSON, sorenson(draw, 80, 64, 12, 5, "-g", "8")],
     "sorenson-odd": [
       SORENSON,
-      sorenson(97, 51, 6, 24, "-g", "100", "-mbd", "rd", "-flags", "+mv4"),
+      sorenson(pan, 97, 51, 6, 24, "-g", "100", "-mbd", "rd", "-flags", "+mv4"),
     ],
-    "sorenson-droppable": [SORENSON, droppable(sorenson(64, 48, 8, 8, "-g", "100"), [7])],
+    // The other two ways to write a size that is not whole macroblocks: a code, and 16 bits a side.
+    "sorenson-fixed": [SORENSON, sorenson(pan, 160, 120, 5, 16, "-g", "100")],
+    "sorenson-wide": [SORENSON, sorenson(pan, 264, 20, 5, 16, "-g", "100")],
+    "sorenson-droppable": [SORENSON, droppable(sorenson(draw, 64, 48, 8, 8, "-g", "100"), [7])],
     "vp6-simple": [VP6, vp6(64, 48, 6, { version: 6, profile: SIMPLE }, 1, 40)],
     "vp6-advanced": [VP6, vp6(80, 48, 8, { profile: ADVANCED, coefficients: TOGETHER }, 2, 40)],
     "vp6-huffman": [VP6, vp6(64, 64, 8, { profile: ADVANCED, coefficients: HUFFMAN }, 3, 40)],

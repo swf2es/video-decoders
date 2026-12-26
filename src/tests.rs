@@ -9,10 +9,12 @@ const LARGEST: usize = 512;
 const OFF: u32 = 1;
 const ON: u32 = 2;
 
-const STREAMS: [&str; 7] = [
+const STREAMS: [&str; 9] = [
     "sorenson",
     "sorenson-droppable",
+    "sorenson-fixed",
     "sorenson-odd",
+    "sorenson-wide",
     "vp6-advanced",
     "vp6-alpha",
     "vp6-huffman",
@@ -207,11 +209,13 @@ fn a_frame_larger_than_the_limit_is_refused() {
         let decoder = Decoder::new(codec);
         decoder.decode(&frames[0]);
         let (width, height) = decoder.size();
-        // VP6 comes in whole macroblocks, so that its limit is the next one's.
+        // VP6 comes in whole macroblocks, so that its limit is the next one's. Sorenson's is the
+        // picture's as it is shown, not as it is coded.
+        let less = if codec == SORENSON { 1 } else { 16 };
         for (limit, status) in [
             ((width, height), DECODED),
-            ((width - 16, height), TOO_LARGE),
-            ((width, height - 16), TOO_LARGE),
+            ((width - less, height), TOO_LARGE),
+            ((width, height - less), TOO_LARGE),
             ((0, 0), TOO_LARGE),
         ] {
             let decoder = Decoder::within(codec, limit.0, limit.1);
@@ -232,6 +236,10 @@ fn a_vp6_limit_takes_in_the_macroblock_it_ends_in() {
 fn sorenson_frame(width: u16, height: u16, kind: u8, macroblocks: &str) -> Vec<u8> {
     let mut bits = format!("00000000000000001{:013b}001{width:016b}{height:016b}", 0);
     write!(bits, "{kind:02b}0010100{macroblocks}").unwrap();
+    pack(&bits)
+}
+
+fn pack(bits: &str) -> Vec<u8> {
     bits.as_bytes()
         .chunks(8)
         .map(|byte| {
@@ -239,6 +247,22 @@ fn sorenson_frame(width: u16, height: u16, kind: u8, macroblocks: &str) -> Vec<u
             u8::from_str_radix(&byte, 2).unwrap()
         })
         .collect()
+}
+
+/// The frame behind these bits, with its size written so: a code of 3 bits, and the numbers it asks
+/// for.
+fn with_size(before: &str, frame: &[u8], size: &str) -> Vec<u8> {
+    let bits: String = frame.iter().map(|byte| format!("{byte:08b}")).collect();
+    let numbers = match &bits[30..33] {
+        "000" => 16,
+        "001" => 32,
+        _ => 0,
+    };
+    pack(&format!(
+        "{before}{}{size}{}",
+        &bits[..30],
+        &bits[33 + numbers..]
+    ))
 }
 
 /// A macroblock of a colour, each block a DC of 8 bits.
@@ -270,7 +294,59 @@ fn a_header_of_a_huge_picture_is_refused() {
     assert_eq!(decoder.decode(&sorenson_frame(16, 16, 3, "")), BROKEN);
 }
 
-/// h263-rs deblocks a plane of one row as if it had more, and panics.
+/// A size in whole macroblocks no longer fits the header's 16 bits.
+#[test]
+fn the_last_macroblock_of_a_header_is_refused() {
+    let decoder = Decoder::within(SORENSON, usize::MAX, usize::MAX);
+    let macroblocks = flat_macroblock().repeat(65520 / 16);
+    for (size, status) in [(65519, DECODED), (65520, DECODED), (65521, TOO_LARGE)] {
+        for (width, height) in [(size, 1), (1, size)] {
+            let frame = sorenson_frame(width, height, 0, &macroblocks);
+            assert_eq!(decoder.decode(&frame), status, "{width}x{height}");
+        }
+    }
+}
+
+/// However its size is written, and whatever is cut from it, a picture decodes to the same, and is
+/// deblocked with what is behind the cut.
+#[test]
+fn a_picture_is_its_macroblocks_cut() {
+    let bytes = |(width, height)| format!("000{width:08b}{height:08b}");
+    let words = |(width, height)| format!("001{width:016b}{height:016b}");
+    let sizes = [
+        ((160, 120), "110".to_string()),
+        ((160, 120), bytes((160, 120))),
+        ((153, 113), bytes((153, 113))),
+        ((160, 121), words((160, 121))),
+        ((145, 128), words((145, 128))),
+    ];
+    let frames = stream("sorenson-fixed").frames;
+    for ((width, height), size) in sizes {
+        // With a bit too many before the start code as well, which h263-rs accepts.
+        for late in ["", "0"] {
+            let whole = Decoder::new(SORENSON);
+            let cut = Decoder::new(SORENSON);
+            for frame in &frames {
+                assert_eq!(
+                    whole.decode(&with_size("", frame, &bytes((160, 128)))),
+                    DECODED
+                );
+                assert_eq!(cut.decode(&with_size(late, frame, &size)), DECODED);
+                assert_eq!(cut.size(), (width, height));
+                for deblocking in [OFF, ON] {
+                    let pixels = whole.pixels(deblocking).unwrap();
+                    let rows = pixels.chunks(160 * 4).take(height);
+                    let shown: Vec<u8> = rows.flat_map(|row| &row[..width * 4]).copied().collect();
+                    assert!(
+                        cut.pixels(deblocking).unwrap() == shown,
+                        "{width}x{height} by {size}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_smallest_pictures_can_be_deblocked() {
     for (width, height) in [(1, 1), (1, 16), (16, 1), (2, 2), (3, 3), (9, 2)] {
